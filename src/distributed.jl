@@ -502,5 +502,5 @@ function Base.iterate(d::DataLoader{T,B,:distributed}) where {T,B}
     ret = iterate(dl)
     ret === nothing && return nothing
     obs, state = ret
-    return obs, (dl, state)
+    return pinbatch(d.pin_memory, obs), (dl, state)
 end

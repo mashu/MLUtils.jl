@@ -42,6 +42,13 @@ randobs
 slidingwindow
 ```
 
+## Pinned Memory
+
+```@docs
+MLUtils.pin!
+MLUtils.pin_memory!
+```
+
 ## Partitioning
 
 ```@docs

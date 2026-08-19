@@ -1,0 +1,10 @@
+# Standalone environment for `bench_pin.jl` — deliberately separate from `perf/Project.toml`,
+# whose HuggingFaceDatasets dependency this benchmark does not need.
+[deps]
+BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+MLUtils = "f1d291b0-491e-4a28-83b9-f70985020b54"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+
+[sources]
+MLUtils = {path = "../.."}

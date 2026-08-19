@@ -46,6 +46,8 @@ and any custom [data container](@ref "Data Containers").
 - **`num_workers`**: load batches on worker **processes**. Default `0` (off).
 - **`buffer`**: reuse a preallocated buffer across iterations via
   [`getobs!`](@ref), avoiding per-batch allocations. Default `false`.
+- **`pin_memory`**: page-lock each batch, for faster transfers to the GPU (see
+  [Pinned memory](@ref)). Default `false`.
 
 See the [`DataLoader`](@ref) docstring for the complete list. The
 [`eachobs`](@ref) function is a thin convenience wrapper that constructs a
@@ -72,6 +74,47 @@ julia> loader = DataLoader(["a", "bb", "ccc", "dddd"]; batchsize=2, collate=join
 julia> first(loader)
 "abb"
 ```
+
+## Pinned memory
+
+A host→device copy out of ordinary pageable memory cannot use the GPU's DMA engine: the
+driver stages the bytes through an internal page-locked bounce buffer, which costs an
+extra CPU pass and rules out asynchronous copies. `pin_memory` page-locks each batch on
+its way out of the loader, as PyTorch's `DataLoader(pin_memory=True)` does:
+
+```julia
+using MLUtils, CUDA
+
+loader = DataLoader(Xtrain; batchsize=128, shuffle=true, pin_memory=CUDA.pin)
+```
+
+Page-locking is a driver call, so the loader takes the function that does it. Passing
+`pin_memory=true` uses [`MLUtils.pin!`](@ref) instead, which is a no-op until a backend
+gives it a method:
+
+```julia
+MLUtils.pin!(x::Array) = CUDA.pin(x)
+```
+
+Every dense host array in a batch is pinned, whether the batch is one array or a tuple,
+named tuple, dict or uncollated vector of them, and pinning happens in place — the batch
+you get is the one the loader built. Numeric arrays that are not dense host memory (a
+`CuArray`, a view, a `BitArray`) cannot be page-locked as they stand and are skipped.
+
+Page-locking is not free: it walks and locks the pages of the range, at a cost comparable
+to copying the same bytes. It pays off when the memory is **reused**, so that the cost is
+paid once and every later batch is copied to the device by DMA. `pin_memory=true` with
+`buffer=true` is that case — one buffer, pinned on the first batch, written in place
+thereafter — as long as collation leaves that buffer intact: `collate=nothing` yields the
+buffer itself and `collate=false` yields the per-observation buffers, but `collate=true` or
+a collate function builds a fresh array each batch, which is pinned each batch. With `buffer=false` each batch is freshly allocated memory that is pinned,
+used once, and released, which can easily cost more than the pageable copy it saves.
+Measure before keeping it.
+
+`pin!` is called once per array per batch, so it must tolerate being handed memory it has
+already pinned, and should return quickly when it is — `CUDA.pin` keeps a registry and
+does. See [Threaded preprocessing into pinned buffers](@ref) for the whole setup —
+worker threads, reused buffers and pinning — in one example.
 
 ## Parallel vs. distributed loading
 
@@ -242,8 +285,68 @@ end
 
 For allocation-free loading, DataAugmentation's
 [`Buffered`](https://fluxml.ai/DataAugmentation.jl/dev/) pipelines pair naturally
-with a [`getobs!`](@ref) method and the `buffer=true` option; see
-[Data Containers](@ref) for details.
+with a [`getobs!`](@ref) method and the `buffer=true` option, which is what the next
+example builds on.
+
+### Threaded preprocessing into pinned buffers
+
+Combining the three keywords gives the configuration that keeps a GPU fed: worker
+threads run the preprocessing, they write into a small ring of reused buffers instead
+of allocating, and those buffers are page-locked once so every batch reaches the device
+by DMA. What makes it work is a **batched, in-place** [`getobs!`](@ref) — with the
+default collation the batch *is* the buffer, so nothing is reallocated per iteration
+and nothing is pinned twice.
+
+```julia
+using MLUtils, CUDA
+
+MLUtils.pin!(x::Array) = CUDA.pin(x)     # once, anywhere in your code
+
+struct Augmented{T}
+    images::T                            # width × height × channels × observations
+end
+
+MLUtils.numobs(d::Augmented) = size(d.images, 4)
+
+# The expensive part, writing straight into the batch buffer.
+function augment!(dst, src)
+    dst .= rand(Bool) ? reverse(src; dims = 1) : src
+    return dst
+end
+
+function MLUtils.getobs!(buffer, d::Augmented, idxs::AbstractVector)
+    for (j, i) in enumerate(idxs)
+        augment!(view(buffer, :, :, :, j), view(d.images, :, :, :, i))
+    end
+    return buffer
+end
+
+# Allocating version, used to size the buffer (and whenever `buffer=false`).
+MLUtils.getobs(d::Augmented, idxs::AbstractVector) =
+    getobs!(similar(d.images, size(d.images)[1:3]..., length(idxs)), d, idxs)
+```
+
+```julia
+loader = DataLoader(Augmented(images);
+                    batchsize  = 128,
+                    shuffle    = true,
+                    partial    = false,   # every batch fills the buffer exactly
+                    buffer     = true,    # reuse it instead of allocating
+                    parallel   = 4,       # 4 worker threads, 5 buffers in the ring
+                    pin_memory = true)
+
+for x in loader
+    xgpu = CuArray(x)                     # DMA out of pinned memory
+    # train on xgpu ...
+end
+```
+
+Start Julia with `julia -t auto`, or the worker threads have nowhere to run. Two
+properties of this setup are worth keeping in mind: `parallel` breaks batch ordering,
+and a buffered batch is only valid for the current iteration — the ring hands it back
+to a worker afterwards — so copy it to the device (as the loop above does) rather than
+holding on to it. Leave `collate` at its default here: `collate=true` or a collate
+function builds a fresh array per batch, which is allocated and pinned every time.
 
 ## Worked example: a Hugging Face dataset (`num_workers`)
 
@@ -301,6 +404,55 @@ up at all.
     the **REPL** or via `eval` has no source file; a loader that needs to ship it fails
     fast with a clear error naming it, rather than a cryptic worker-side `UndefVarError`
     — put it in a file, or fall back to an anonymous function.
+
+## Worked example: on-the-fly simulated data
+
+Not every source is a dataset sitting on disk. If batches come from a simulator, an
+environment, or any other generator, the observation interface still fits — you just
+choose what an "observation" is, and here the natural choice is **one simulated batch**.
+That makes the shape fixed, which in turn makes buffer reuse and pinning trivial: the
+simulator writes directly into a page-locked buffer and nothing is ever copied or
+reallocated.
+
+```julia
+using MLUtils, CUDA
+
+MLUtils.pin!(x::Array) = CUDA.pin(x)
+
+struct Simulator
+    steps::Int          # what you choose to call an epoch
+    maxlen::Int
+    batchsize::Int
+end
+
+MLUtils.numobs(s::Simulator) = s.steps
+
+MLUtils.getobs!(buffer, s::Simulator, i::Int) = simulate!(buffer, i)   # fills in place
+MLUtils.getobs(s::Simulator, i::Int) =
+    simulate!(zeros(Float32, s.maxlen, s.batchsize), i)
+
+sim = Simulator(1000, 128, 32)
+
+for x in eachobs(sim; buffer = true, parallel = 4, pin_memory = true)
+    xgpu = CuArray(x)
+    # train on xgpu ...
+end
+```
+
+[`eachobs`](@ref) defaults to `batchsize=-1`, so each step yields one observation — your
+batch. Four worker threads simulate concurrently into a ring of five buffers, each
+page-locked on first use and never again; in steady state the loop allocates nothing and
+copies nothing on the host.
+
+A few things are different when the data is generated rather than stored. An epoch
+boundary is whatever you set `numobs` to. `shuffle` is meaningless, since observation `i`
+is not a fixed sample — drop it. Julia's default RNG is task-local, so worker threads draw
+independent streams; seed from `i` inside `simulate!` if you want runs to be reproducible.
+
+If observations have variable length, note that a fixed buffer needs a fixed shape, so
+pick a `maxlen` and pad: the waste is proportional to the spread, which is negligible when
+lengths cluster and only worth avoiding (by bucketing lengths into a few sizes) when they
+do not. A simulator that can pick its own length sidesteps the question entirely.
 
 ## Where to go next
 

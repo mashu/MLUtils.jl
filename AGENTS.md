@@ -68,6 +68,7 @@ reused buffers).
 | `src/obsview.jl` | `ObsView` — lazy per-observation view |
 | `src/batchview.jl` | `BatchView` — lazy batched view + collate logic |
 | `src/dataloader.jl` | `DataLoader`, `eachobs` |
+| `src/pin.jl` | pinned (page-locked) host memory: `pin_memory`, pinning-backend registry |
 | `src/parallel.jl` | threaded loading: `eachobsparallel`, `Loader`, `RingBuffer` |
 | `src/obstransform.jl` | lazy transforms: `mapobs`, `filterobs`, `groupobs`, `joinobs`, `shuffleobs` |
 | `src/batch.jl` | `batch`, `batchseq`, `batch_sequence`, `unbatch` |

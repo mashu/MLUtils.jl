@@ -49,6 +49,10 @@ export obsview, ObsView, ObsDim
 include("dataloader.jl")
 export eachobs, DataLoader
 
+include("pin.jl")
+# `pin!` and `pin_memory!` are not exported: the `DataLoader(; pin_memory)` keyword
+# is the API, and `MLUtils.pin!` is the method a GPU backend adds.
+
 include("parallel.jl")
 
 include("shmem.jl")

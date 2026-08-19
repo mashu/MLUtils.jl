@@ -36,7 +36,7 @@ function eachobs(data; batchsize=-1, kws...)
 end
 
 """
-    DataLoader(data; [batchsize, buffer, collate, parallel, num_workers, partial, rng, shuffle])
+    DataLoader(data; [batchsize, buffer, collate, parallel, num_workers, partial, pin_memory, rng, shuffle])
 
 An object that iterates over mini-batches of `data`,
 each mini-batch containing `batchsize` observations
@@ -100,6 +100,13 @@ The original data is preserved in the `data` field of the DataLoader.
     is that received array leaves are dense, **writable** `Array`s — views and `BitArray`s are
     materialized to a dense `Array`, and a container's element type may widen (e.g.
     `Dict{String,Any}`).
+- **`pin_memory`**: Page-lock each batch, as PyTorch's `DataLoader(pin_memory=True)` does, so
+    that the GPU can DMA out of it. Pass your backend's page-locking function
+    (`pin_memory=CUDA.pin`), or `true` to use [`MLUtils.pin!`](@ref). Every dense host array in
+    the batch is pinned in place — tuples, named tuples, dicts and uncollated vectors are
+    descended into, device arrays and views are left alone. Page-locking costs about as much
+    as copying the same bytes, so it pays off when the memory is reused (`buffer=true`) rather
+    than freshly allocated per batch. Default `false`.
 - **`partial`**: This argument is used only when `batchsize > 0`.
   If `partial=false` and the number of observations is not divisible by the batchsize,
   then the last mini-batch is dropped. Default `true`.
@@ -160,7 +167,7 @@ julia> first(DataLoader(["a", "b", "c", "d"], batchsize=2, collate=collate_fn))
 "ab"
 ```
 """
-struct DataLoader{T<:Union{ObsView,BatchView},B,P,C,O,R<:AbstractRNG}
+struct DataLoader{T<:Union{ObsView,BatchView},B,P,C,O,R<:AbstractRNG,PM}
     data::O  # original data
     _data::T # data wrapped in ObsView / BatchView
     batchsize::Int
@@ -170,6 +177,7 @@ struct DataLoader{T<:Union{ObsView,BatchView},B,P,C,O,R<:AbstractRNG}
     parallel::Union{Bool,Int}
     num_workers::Int  # 0 (off) or N managed worker processes
     shm::Bool  # shared-memory batch transport under num_workers; resolved from the `shm` kwarg
+    pin_memory::PM  # `nothing` (off) or the function page-locking each array of a batch
     collate::C
     rng::R
     _cache::Base.RefValue{Any}  # lazily holds the distributed pool/closure; unused otherwise
@@ -188,6 +196,7 @@ function DataLoader(
         parallel::Union{Bool,Integer} = false,
         num_workers::Integer = 0,
         shm::Union{Bool,Nothing} = nothing,
+        pin_memory = false,
         shuffle::Bool = false,
         batchsize::Int = 1,
         partial::Bool = true,
@@ -240,12 +249,13 @@ function DataLoader(
     parallel = parallel isa Bool ? parallel : Int(parallel)
     num_workers = Int(num_workers)
     shm = shm::Bool  # resolved above to a concrete Bool
+    pin = pinfunction(pin_memory)
     P = distributed ? :distributed : (_nworkers(parallel) > 0 ? :parallel : :serial)
     # for buffer == false and external buffer, we keep as is
 
-    T, O, B, C, R = typeof(_data), typeof(data), typeof(buffer), typeof(collate), typeof(rng)
-    return DataLoader{T,B,P,C,O,R}(data, _data, batchsize, buffer,
-                                partial, shuffle, parallel, num_workers, shm, collate, rng, Ref{Any}(nothing))
+    T, O, B, C, R, PM = typeof(_data), typeof(data), typeof(buffer), typeof(collate), typeof(rng), typeof(pin)
+    return DataLoader{T,B,P,C,O,R,PM}(data, _data, batchsize, buffer,
+                                partial, shuffle, parallel, num_workers, shm, pin, collate, rng, Ref{Any}(nothing))
 end
 
 
@@ -256,7 +266,7 @@ function Base.iterate(d::DataLoader{T,B,:serial}) where {T,B}
     data = d.shuffle ? _shuffledata(d.rng, d._data) : d._data
     iter = (getobs!(d.buffer, data, i) for i in 1:numobs(data))
     obs, state = iterate(iter)
-    return obs, (iter, state)
+    return pinbatch(d.pin_memory, obs), (iter, state)
 end
 
 # buffered - parallel case
@@ -265,7 +275,7 @@ function Base.iterate(d::DataLoader{T,B,:parallel}) where {T,B}
     data = d.shuffle ? _shuffledata(d.rng, d._data) : d._data
     iter = _eachobsparallel_buffered(d.buffer, data; nworkers=_nworkers(d.parallel))
     obs, state = iterate(iter)
-    return obs, (iter, state)
+    return pinbatch(d.pin_memory, obs), (iter, state)
 end
 
 # unbuffered - serial case
@@ -274,7 +284,7 @@ function Base.iterate(d::DataLoader{T,Bool,:serial}) where {T}
     data = d.shuffle ? _shuffledata(d.rng, d._data) : d._data
     iter = (getobs(data, i) for i in 1:numobs(data))
     obs, state = iterate(iter)
-    return obs, (iter, state)
+    return pinbatch(d.pin_memory, obs), (iter, state)
 end
 
 # unbuffered - parallel case
@@ -283,15 +293,15 @@ function Base.iterate(d::DataLoader{T,Bool,:parallel}) where {T}
     data = d.shuffle ? _shuffledata(d.rng, d._data) : d._data
     iter = _eachobsparallel_unbuffered(data; nworkers=_nworkers(d.parallel))
     obs, state = iterate(iter)
-    return obs, (iter, state)
+    return pinbatch(d.pin_memory, obs), (iter, state)
 end
 
 ## next iterations
-function Base.iterate(::DataLoader, (iter, state))
+function Base.iterate(d::DataLoader, (iter, state))
     ret = iterate(iter, state)
     isnothing(ret) && return
     obs, state = ret
-    return obs, (iter, state)
+    return pinbatch(d.pin_memory, obs), (iter, state)
 end
 
 _shuffledata(rng, data::ObsView) = shuffleobs(rng, data)
@@ -387,6 +397,7 @@ function mapobs(f, d::DataLoader)
                     parallel=d.parallel,
                     num_workers=d.num_workers,
                     shm=d.shm,
+                    pin_memory=d.pin_memory,
                     collate=collate,
                     rng=d.rng)
 end
@@ -404,6 +415,7 @@ function Base.showarg(io::IO, d::DataLoader, toplevel)
     d.num_workers == 0 || print(io, ", num_workers=", d.num_workers)
     # Print `shm` only when it deviates from the auto-resolved platform default.
     d.shm == (d.num_workers > 0 && _shm_supported()) || print(io, ", shm=", d.shm)
+    d.pin_memory === nothing || print(io, ", pin_memory=", d.pin_memory)
     d.shuffle == false || print(io, ", shuffle=", d.shuffle)
     d.batchsize == 1 || print(io, ", batchsize=", d.batchsize)
     d.partial == true || print(io, ", partial=", d.partial)
