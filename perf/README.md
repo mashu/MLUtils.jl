@@ -25,6 +25,9 @@ speedups below are computed from.
 # Julia (MLUtils; dev's ../ and, by default, a sibling HuggingFaceDatasets checkout)
 julia --project=perf perf/bench_loader.jl        # EPOCHS=8 by default
 
+# `buffer` / `pin_memory` cost and benefit (needs a GPU for the transfer sections)
+julia --project=perf/pin -t auto perf/pin/bench_pin.jl
+
 # PyTorch (self-contained uv script; downloads torch/torchvision/datasets)
 uv run perf/bench_loader.py                       # EPOCHS=8
 ```
@@ -81,3 +84,16 @@ Column meanings:
   is much heavier than forking a CPython worker. It is paid once per warm pool and amortizes away
   over a real training run, but it makes a *short* run look like it barely beats serial — which is
   exactly why the table separates setup from warm steady-state.
+
+## `bench_pin.jl` — `buffer` and `pin_memory`
+
+A second benchmark, in its own environment (`perf/pin/`) so that it needs neither the
+HuggingFace dataset nor a local checkout of it: a plain `Float32` matrix,
+`batchsize=128`, iterated one epoch at a time across the `buffer` × `pin_memory` combinations,
+plus two threaded ones. It reports per-epoch time, bytes and allocation count for loading alone;
+the same with a host→device copy of every batch; and micro-benchmarks of the page-locking call
+and of a device copy out of pinned vs. pageable memory.
+
+What the numbers are there to show: `buffer=true` removes the per-batch allocation, and pinning
+pays off when the memory it page-locks is reused — page-locking a freshly allocated batch every
+iteration costs about as much as the copy it saves.

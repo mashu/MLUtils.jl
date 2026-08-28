@@ -418,6 +418,79 @@ end
     end
 end
 
+@testset "pin_memory" begin
+    X2 = reshape([1:10;], (2, 5))
+    Y2 = [1:5;]
+
+    # Stand-in backend: same contract as `CUDA.pin`, but records instead of page-locking.
+    recorder() = (rec = Any[]; (rec, x -> push!(rec, x)))
+
+    @testset "off by default" begin
+        d = DataLoader(X2; batchsize=2)
+        @test d.pin_memory === nothing
+        @test @inferred(first(d)) == X2[:, 1:2]
+        @test collect(d) == [X2[:, 1:2], X2[:, 3:4], X2[:, 5:5]]
+    end
+
+    @testset "batches are pinned in place" begin
+        rec, pin = recorder()
+        batches = collect(DataLoader(X2; batchsize=2, pin_memory=pin))
+        @test batches == [X2[:, 1:2], X2[:, 3:4], X2[:, 5:5]]
+        @test rec == batches
+        @test all(rec[i] === batches[i] for i in 1:3)   # pinned where they lie, not copied
+    end
+
+    @testset "nested batches" begin
+        rec, pin = recorder()
+        b = first(DataLoader((x=X2, y=Y2); batchsize=2, pin_memory=pin))
+        @test rec == [b.x, b.y]
+
+        rec, pin = recorder()
+        b = first(DataLoader(X2; batchsize=2, collate=false, pin_memory=pin))
+        @test b isa Vector{Vector{Int}}   # uncollated: one leaf per observation
+        @test rec == b
+
+        rec, pin = recorder()
+        b = Dict("x" => rand(4, 2), "n" => 3)
+        @test MLUtils.pin_memory!(pin, b) === nothing
+        @test rec == [b["x"]]
+    end
+
+    @testset "leaves that cannot be page-locked" begin
+        rec, pin = recorder()
+        for x in (["a", "b"], trues(8), view(rand(4, 4), :, 1:2), CustomArray(4, 3))
+            MLUtils.pin_memory!(pin, x)
+        end
+        @test isempty(rec)
+    end
+
+    @testset "buffer, parallel and distributed paths" begin
+        rec, pin = recorder()
+        d = DataLoader(X2; batchsize=2, partial=false, buffer=true, pin_memory=pin)
+        batches = [b for _ in 1:2 for b in d]
+        @test all(b === batches[1] for b in batches)
+        @test length(rec) == 4                          # the same buffer, pinned each batch
+
+        rec, pin = recorder()
+        @test length(collect(DataLoader(X2; batchsize=2, parallel=1, pin_memory=pin))) == 3
+        @test length(rec) == 3
+    end
+
+    @testset "pin_memory=true" begin
+        @test MLUtils.pin!(X2) === X2                   # no backend loaded: a no-op
+        d = DataLoader(X2; batchsize=2, pin_memory=true)
+        @test d.pin_memory === MLUtils.pin!
+        @test collect(d) == [X2[:, 1:2], X2[:, 3:4], X2[:, 5:5]]
+        @test occursin("pin_memory=", string(d))
+    end
+
+    @testset "mapobs keeps the setting" begin
+        _, pin = recorder()
+        @test mapobs(identity, DataLoader(X2; batchsize=2, collate=true)).pin_memory === nothing
+        @test mapobs(identity, DataLoader(X2; batchsize=2, collate=true, pin_memory=pin)).pin_memory === pin
+    end
+end
+
 @testset "Empty handling" begin
     xtrain = Matrix{Float64}(undef, 3, 0)
     data = DataLoader(xtrain, batchsize = 0, partial = true);
